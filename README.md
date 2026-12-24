@@ -6,6 +6,14 @@ A script (Playwright) runs every check in its own browser, so every check does e
 
 ## How it works
 
+The quickest way is the guided run. It asks for the brand, your name and the two Share links, checks them (it refuses a Live link that points at the same preview as the workspace link), saves the release file for you, then runs the live check, the preview check and the report:
+
+```
+uv run gtm-qa start
+```
+
+The same steps one at a time, for several brands, re-runs or scripts:
+
 ```
 gtm-qa new <release> --sites a,b   create releases/<release>.toml (one block per brand) and fill it in
 gtm-qa run <release> live          every brand on its Live container, before your change
@@ -49,11 +57,8 @@ The terminal prints each step as it runs.
 **Results:**
 
 - `runs/<release>/<brand>/<live|preview>/results.json` and `screenshots/`, one set per check.
-- `runs/<release>/report.html`, a single file you open in any browser. It contains:
-  - a summary per brand;
-  - the failed rows, with the evidence on each side and the reason;
-  - a "Passed" list you can expand;
-  - lists of tags removed or added and settings changes, when container exports are given.
+- `requests.json` next to each `results.json`: every request the page sent at each step, with its status (emails and hashed IDs redacted).
+- `runs/<release>/report.html`, a single file you open in any browser. See "The Live vs Preview report" below.
 
   The first check's product is reused by the second, so both test the same item.
 
@@ -137,6 +142,39 @@ When a site changes and a step fails, the screenshots show where it stopped. Fix
 
 Recipes so far: myprotein, lookfantastic, christophe-robin, myvitamins, cult-beauty, mankind.
 
+## The Live vs Preview report
+
+`gtm-qa report <release>` compares the two checks (`gtm_qa_wizard/compare.py`) and writes one page:
+
+- **Counts at the top:** to fix, to review, fixed, unchanged. Click one to hide or show that group.
+- **What changed:** one line per difference, grouped across steps ("GA4: ep.page_category changed · Opt-in: 4 steps"). Open a line for the reason, the values on each side, and buttons that jump to the step. Filter by journey, vendor or search text; "Copy findings" puts the list on the clipboard as text.
+- **Step by step:** pick a journey (opt-in or opt-out) and a step. Each vendor lists the tags that fired and the calls it received, Live next to Preview. Click a tag for the event it fired on, the trigger that fired it with every condition and the value it saw (✓ or ✗), its blocking triggers, the consent state when it fired, the variables it read and its settings as resolved. Click a call for its parameters. Screenshots of both checks are under each step.
+- **How tags were paired:** every Live tag and the Preview tag it was matched to.
+
+**Tags are paired before anything is judged,** because a clean-up release renames or re-creates most of them. A tag is paired by its name, then its GTM tag ID, then by what it is and does: same vendor, same type, similar settings, firing at the same steps. A renamed tag that still fires is "same". If a pair is wrong, set it yourself under the brand in the release file:
+
+```toml
+pairs = { "Old tag name" = "New tag name" }
+```
+
+**How a difference is judged:**
+
+| | When |
+|---|---|
+| **Fail** | A tag that fired on Live has no counterpart firing in Preview. A tag fails in Preview only. A vendor stops getting a call. A key value (value, currency, items, IDs) is lost or broken. A variable had a value when the tag fired on Live and has none in Preview. Something new fires before the consent choice or after Reject all. |
+| **Review** | A new tag or call. A tag that fires on another event or another number of times. A value that changed. A tag that stopped firing while its vendor still gets the same calls. A step the two checks didn't finish the same way. |
+| **Fixed** | A tag that failed on Live and succeeds in Preview; a broken value that's right in Preview. |
+
+**Not counted:** heartbeat pings, scroll and engagement events, promotion events (the promotions on a page differ between visits), values that differ on every visit (session and visitor IDs, timestamps), text sent as a number (`ep.value` → `epn.value`), and a tag or call that only moved to the step before or after (a late request lands in the next step). Under consent mode a Google tag may start without consent, so a Google tag is judged by the calls it sends.
+
+**On-screen triggers** (Element Visibility, Scroll Depth, Timer, clicks) differ from run to run, so a tag on one that misses a step isn't counted. But when such a tag fired at two or more steps on Live and its counterpart never fires anywhere in Preview, it's a Fail, and the report names the trigger setting that changed. In testing this found a tag whose Element Visibility selector had been changed in the workspace to one that matched nothing on the pages tested.
+
+**When a tag didn't fire, the report says why,** from the triggers the container evaluated: the blocking trigger that passed, the condition that wasn't met and the value it saw, or that none of its trigger events happened on that step.
+
+`gtm-qa report <release> --classic` writes the previous report (tags matched by exact name) to `report-classic.html`. A live-only report still uses it.
+
+**One run is one sample.** A site doesn't behave identically twice: in testing, one of four runs lost a GA4 `view_cart` after Reject all that the others sent. Before acting on a Fail, check that it's there on a second run, or run the noise test below.
+
 ## What the report can and can't see
 
 **Vendor calls:** what reached each vendor, at every step of both journeys: calls, events and the key parameters (value, currency, items, IDs).
@@ -156,17 +194,41 @@ For MYP_NC, for example: "Pinterest - Search → Pinterest - Pixel - Search. Tri
 - **Page steps** record the tags fired on that page.
 - **In-page steps** (the consent click, Add to basket, the Checkout click) record only the tags that action added.
 
-These recorded tags fill the "Tag fired" columns and catch tags that stopped firing. Under each tag, the report shows the event it fired on, for example "TikTok - Cheq ✓ on cheq_response": the tool selects each new event in Tag Assistant's message list in turn (about 10 seconds for a page with 30 events). To get a live-version link: GTM › Versions › the live version › Preview › Share.
+**Where the tag data comes from:** in debug mode the container sends Tag Assistant a full account of what it does: its tags, triggers and variables, and for every event which triggers passed (each condition with the value it saw), which tags started and with what settings, and every variable's value. The tool records that stream as it arrives (`capture/debug-stream.js`), so it needs no clicking through Tag Assistant's screen. If the stream is missing, it falls back to reading the tag names from the screen, and the report says triggers and variables weren't recorded.
+
+To get a live-version link: GTM › Admin › Environments › Live › Share Preview. The Preview button's own link is no use for Live: every user has one quick-preview slot per container, and it serves whichever workspace was previewed last.
+
+**CAPTCHA:** if a step ends on a CAPTCHA (Mankind's guest checkout shows a reCAPTCHA), the step is marked incomplete and isn't compared. The tool never solves one. With `--headed` it waits for you to solve it in the window.
+
+## What Playwright does for the run
+
+The tool is a browser harness: Playwright launches Chromium, the recipe's steps drive it, and the run collects what each step produced. What it uses:
+
+| Playwright feature | Used for |
+|---|---|
+| A new browser context per journey | A fresh visitor every time: no cookies, no cache, no earlier consent. |
+| Request routing | Adding your Share link's codes to the `gtm.js` request, so your workspace loads with no sign-in. |
+| Request and response events | Every request of every step, with its status, in `requests.json`. |
+| Init scripts | The capture script on the site, and the debug-stream reader in the Tag Assistant tab. |
+| Console and page-error events | **JavaScript errors per step.** An uncaught exception or `console.error` that no step of Live's journey shows is listed as "New JavaScript error in Preview" (to review): a tag's script, or code it calls, now throws. |
+| Tracing | **A trace of every journey, kept when a step doesn't finish** (`trace-<journey>.zip` next to the results; the run prints the command to open it). It replays each action with a screenshot strip, the network and the console. `--trace` keeps every journey's, with page snapshots. |
+| Screenshots | One per step, per check. |
+| Headed mode (`--headed`) | Watching a run, paying in a purchase test, solving a CAPTCHA yourself. |
+
+Kept fixed on purpose: the steps come from the recipe, not from an AI deciding what to click, because Live and Preview must do exactly the same thing for a difference to mean anything.
 
 **Tag Assistant runs in both checks or in neither.** Its debug mode changes how some tags behave. On LookFantastic, a preview check with Tag Assistant against a live check without it showed 14 failures; with neither using it, there was 1. So without a live-version link, Tag Assistant is skipped in both checks and the run says so. `--no-tag-assistant` turns it off.
 
 ## Tests
 
 ```
+uv run python tests/test_compare.py
 uv run python tests/test_report.py
 ```
 
-This checks that the report reproduces the MYP_NC release: 3 failed of 123 checked. The data is client data, so it's kept outside git, in `tests/fixtures/`, and the test skips without it.
+`test_compare.py` checks the Live vs Preview rules on a small made-up journey: renamed tags are paired, a lost tag fails and names its blocking trigger, `ep.value` → `epn.value` isn't a failure, a lost variable fails, a tag after Reject all fails, a call that only moved a step isn't reported, an on-screen tag that never fires in Preview fails and names the changed setting, and a JavaScript error new in Preview is flagged.
+
+`test_report.py` checks that the classic report reproduces the MYP_NC release: 3 failed of 123 checked. The data is client data, so it's kept outside git, in `tests/fixtures/`, and the test skips without it.
 
 ## Build status
 

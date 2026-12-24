@@ -28,8 +28,18 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunpa
 from . import __version__, release
 
 QA_JS = (Path(__file__).parent / "capture" / "qa-capture.js").read_text(encoding="utf-8")
+DS_JS = (Path(__file__).parent / "capture" / "debug-stream.js").read_text(encoding="utf-8")
 CAPTURE_VERSION = "capture-standard-v4"
 WAIT_S = 8
+# Requests kept in requests.json, the raw log the report classifies. Left out: the site's own pages,
+# styles, fonts, images and media, which are never tracking calls. Scripts from other hosts are kept,
+# because some vendors send their events as script requests (Criteo) and a library load shows a tag ran.
+OWN_STATIC = {"document", "stylesheet", "font", "media", "image", "script", "manifest", "texttrack", "other"}
+NEVER = {"stylesheet", "font", "media", "manifest", "texttrack"}
+REDACT = [(re.compile(r"[\w.+-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+"), "[email]"),
+          (re.compile(r"((?:^|[?&;])(?:em|email|e_mail|ph|phone|external_id|ud\[[^\]=]*\])=)[^&;]*", re.I), r"\1[redacted]")]
+CAPTCHA = ("iframe[src*='recaptcha'][src*='bframe']", "iframe[src*='hcaptcha.com'][src*='challenge']",
+           "iframe[src*='challenges.cloudflare.com']", "iframe[src*='geo.captcha-delivery.com']")
 # request types that are never tracking calls
 IGNORED_TYPES = {"document", "stylesheet", "script", "font", "media", "manifest", "texttrack", "eventsource", "websocket", "other"}
 ONETRUST_ACCEPT = ["#onetrust-accept-btn-handler"]
@@ -138,6 +148,14 @@ class TagAssistant:
         except Exception:
             pass
 
+    def drain(self):
+        """What the container reported since the last call (capture/debug-stream.js), or None when
+        the stream isn't there."""
+        try:
+            return self.tab.evaluate("() => window.__qaDS ? window.__qaDS.drain() : null")
+        except Exception:
+            return None
+
     def read(self):
         """Tags fired at this step: [{name, status, count}]."""
         self.dismiss()
@@ -219,6 +237,40 @@ def parse_preview(link):
     return {"container": cid.group(1) if cid else None, "gtm_auth": auth.group(1), "gtm_preview": prev.group(1)}
 
 
+def redact(text, limit):
+    """Email addresses and phone / user-data parameters removed, then cut to `limit` characters."""
+    if not text:
+        return text
+    for rx, to in REDACT:
+        text = rx.sub(to, text)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def stream_tags(events):
+    """The tags a step's events started, in the shape the Tag fired columns have always had:
+    [{name, status, count, events}]. Tag Assistant's own names for GTM's built-in events are used."""
+    out = {}
+    for ev in events:
+        for t in ev.get("tags") or []:
+            if t["name"].startswith("_implicit_"):   # GTM's own listeners for visibility, timer and group triggers
+                continue
+            k = (t["name"], "failed" if t.get("status") == "failed" else "fired")
+            e = out.setdefault(k, {"name": t["name"], "status": k[1], "count": 0, "events": []})
+            e["count"] += 1
+            label = EVENT_LABEL.get(ev.get("name"), ev.get("name") or "")
+            if label and label not in e["events"]:
+                e["events"].append(label)
+    return list(out.values())
+
+
+EVENT_LABEL = {"gtm.init_consent": "Consent Initialization", "gtm.init": "Initialization", "gtm.js": "Container Loaded",
+               "gtm.dom": "DOM Ready", "gtm.load": "Window Loaded", "gtm.historyChange": "History Change",
+               "gtm.historyChange-v2": "History Change", "gtm.click": "Click", "gtm.linkClick": "Link Click",
+               "gtm.formSubmit": "Form Submit", "gtm.scrollDepth": "Scroll Depth", "gtm.timer": "Timer",
+               "gtm.elementVisibility": "Element Visibility", "gtm.triggerGroup": "Trigger Group", "gtm.video": "YouTube Video",
+               "gtm.pageError": "JavaScript Error"}
+
+
 def split_batch(url, post):
     """One URL per event: GA4 batches events as lines of the POST body, Meta sends multipart form data
     and TikTok a JSON body, while the capture script reads events from URLs."""
@@ -256,10 +308,14 @@ def journey_steps(recipe):
     return out
 
 
+class StepBlocked(Exception):
+    """A step that couldn't finish for a reason outside the tool (a CAPTCHA)."""
+
+
 class Journey:
     """One journey (opt-in or opt-out) in its own fresh browser context."""
 
-    def __init__(self, browser, brand, recipe, check, journey, product_url, log, ta_link=""):
+    def __init__(self, browser, brand, recipe, check, journey, product_url, log, ta_link="", trace=False, headed=False):
         self.brand, self.recipe, self.check, self.journey, self.log = brand, recipe, check, journey, log
         self.base = brand["url"].rstrip("/")
         self.product_url = product_url
@@ -268,6 +324,11 @@ class Journey:
         self.guest_email = brand.get("guest_checkout_email", "")
         self.current = "Before consent"
         self.urls = {}
+        self.reqs = {}        # step -> the raw requests sent during it (requests.json)
+        self.by_req = {}
+        self.gtm = {}         # container -> its tags, triggers and variables, as the debug stream reported them
+        self.events = {}     # (container, page, GTM event ID) -> that event's records, one per step it reached
+        self.stream = False
         self.previews = {}
         self.applied = []
         if check == "preview":
@@ -278,25 +339,69 @@ class Journey:
                                           "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
         self.ctx = browser.new_context(viewport={"width": 1366, "height": 900}, user_agent=ua, locale="en-GB",
                                        ignore_https_errors=True)
+        self.errs = {}        # step -> JavaScript errors the site's pages raised during it
+        self.ctx.on("console", self.on_console)
+        self.ctx.on("weberror", self.on_weberror)
         if self.previews:
             loader = re.compile("|".join(recipe.get("gtm_loader_patterns") or [r"googletagmanager\.com/gtm\.js"]), re.I)
             self.ctx.route(loader, self.route_loader)
         self.ctx.on("request", self.on_request)
+        self.ctx.on("response", self.on_response)
+        self.ctx.on("requestfailed", self.on_failed)
         self.ctx.add_init_script(QA_JS)
+        if ta_link:
+            self.ctx.add_init_script(DS_JS)   # only acts in the Tag Assistant tab
+        # A trace is always recorded and kept when a step doesn't finish, so a failure can be replayed.
+        # --trace keeps every journey's, with page snapshots.
+        try:
+            self.ctx.tracing.start(screenshots=True, snapshots=bool(trace))
+            self.tracing = True
+        except Exception:
+            self.tracing = False
+        self.trace = trace
         self.ta = TagAssistant(self.ctx, ta_link) if ta_link else None
         if self.ta:   # Tag Assistant's "Connected" badge sits over the cookie banner: hide it (it keeps working)
             self.ctx.add_init_script(HIDE_TA_BADGE)
         self.ta_note = ""
+        self.headed = headed
         self.page = None if self.ta else self.ctx.new_page()
 
+    def js_error(self, kind, text, url, line, page_url):
+        if "tagassistant.google.com" in (page_url or "") or not text:
+            return
+        src = re.sub(r"[?#].*$", "", url or "")
+        self.errs.setdefault(self.current, []).append({"kind": kind, "text": redact(str(text), 400), "src": src + (f":{line}" if src and line else "")})
+
+    def on_console(self, msg):
+        """console.error from the site's own pages. Failed requests are left out: requests.json has them."""
+        try:
+            if msg.type != "error" or msg.text.startswith("Failed to load resource"):
+                return
+            loc = msg.location or {}
+            self.js_error("console.error", msg.text, loc.get("url"), loc.get("lineNumber"), msg.page.url if msg.page else "")
+        except Exception:
+            pass
+
+    def on_weberror(self, err):
+        """An uncaught exception on a page: a script (a tag's, or the site's) threw and nothing caught it."""
+        try:
+            e = err.error
+            stack = getattr(e, "stack", "") or ""
+            m = re.search(r"\((https?://[^\s)]+?):(\d+):\d+\)|at (https?://[^\s)]+?):(\d+):\d+", stack)
+            self.js_error("uncaught", getattr(e, "message", "") or str(e), m and (m.group(1) or m.group(3)), m and (m.group(2) or m.group(4)),
+                          err.page.url if err.page else "")
+        except Exception:
+            pass
+
     def on_request(self, req):
-        if req.resource_type in IGNORED_TYPES or not req.url.startswith("http"):
+        if not req.url.startswith("http"):
             return
         try:   # only the site's own tab, never Tag Assistant's
             if self.page is None or (req.frame and req.frame.page is not self.page):
                 return
         except Exception:
             pass
+        rtype = req.resource_type
         try:
             post = req.post_data
         except Exception:
@@ -307,7 +412,107 @@ class Journey:
                 post = (req.post_data_buffer or b"").decode("utf-8", "ignore") or None
             except Exception:
                 post = None
-        self.urls.setdefault(self.current, []).extend(split_batch(req.url, post))
+        own = urlparse(req.url).hostname == urlparse(self.base).hostname
+        if rtype not in NEVER and not (own and rtype in OWN_STATIC):
+            r = {"u": redact(req.url, 6000), "m": req.method, "t": rtype}
+            if post:
+                r["b"] = redact(post, 6000)
+            self.reqs.setdefault(self.current, []).append(r)
+            self.by_req[req] = r
+        if rtype not in IGNORED_TYPES:
+            self.urls.setdefault(self.current, []).extend(split_batch(req.url, post))
+
+    def on_response(self, resp):
+        r = self.by_req.get(resp.request)
+        if r is not None:
+            r["s"] = resp.status
+
+    def on_failed(self, req):
+        r = self.by_req.get(req)
+        if r is not None:
+            r["f"] = (req.failure or "failed")[:80]
+
+    def captcha(self):
+        """True when a CAPTCHA challenge is showing. The tool never solves one."""
+        for sel in CAPTCHA:
+            try:
+                loc = self.page.locator(sel).first
+                if loc.is_visible(timeout=200) and (loc.bounding_box() or {}).get("height", 0) > 150:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def read_stream(self, rec):
+        """The step's part of the debug stream: its events with the tags, triggers and variable values,
+        plus the container's own lists the first time they arrive. Returns False without a stream."""
+        d = self.ta.drain() if self.ta else None
+        if not d:
+            return False
+        step = {"events": [], "pushes": [], "consent": [], "hits": [], "pages": []}
+
+        def event(x, name=""):
+            """The step's record of a GTM event (its ID and name: a gtag command sent while an event is
+            handled reuses the ID). A tag can start steps after its event did: it's then recorded at
+            the step it started in, with the event's trigger results."""
+            k = (x.get("c"), x.get("pg"), x.get("eid"), name)
+            all_ = self.events.setdefault(k, [])
+            for e in all_:
+                if any(e is s for s in step["events"]):
+                    return e
+            first = all_[0] if all_ else {}
+            e = {"c": k[0], "pg": k[1], "eid": k[2], "name": first.get("name") or name, "consent": first.get("consent") or {},
+                 "tags": [], "rules": first.get("rules") if all_ else []}
+            if all_:
+                e["late"] = True
+            all_.append(e)
+            step["events"].append(e)
+            return e
+
+        for x in d.get("q") or []:
+            t = x.pop("t", "")
+            if t == "init":
+                g = self.gtm.setdefault(x["c"], {"env": x.get("env"), "version": x.get("ver"), "tags": [], "triggers": []})
+                if not x.get("same"):
+                    g["tags"] = x.get("tags") or []
+            elif t == "rules":
+                self.gtm.setdefault(x["c"], {"tags": [], "triggers": []})["triggers"] = x.get("defs") or []
+            elif t == "ev":
+                e = event(x, x.get("name"))
+                e["name"], e["consent"] = x.get("name") or e["name"], x.get("consent") or {}
+            elif t == "rl":
+                e = event(x, x.get("name"))
+                e["rules"][:] = x.get("rules") or []
+            elif t == "tag":
+                e = event(x, x.get("ename"))
+                e["tags"].append({k: x[k] for k in ("name", "id", "fn", "status", "res", "refs", "consent") if k in x} | {"vars": {}})
+            elif t == "ts":
+                for e in reversed(self.events.get((x.get("c"), x.get("pg"), x.get("eid"), x.get("ename"))) or []):
+                    tg = next((g for g in reversed(e["tags"]) if g["name"] == x.get("name")), None)
+                    if tg:
+                        tg["status"] = x.get("status") or tg["status"]
+                        break
+            elif t == "tv":
+                for e in self.events.get((x.get("c"), x.get("pg"), x.get("eid"), x.get("name"))) or []:
+                    for tg in e["tags"]:
+                        for n in tg.get("refs") or []:
+                            if n in (x.get("vars") or {}) and n not in tg["vars"]:
+                                tg["vars"][n] = x["vars"][n]
+            elif t == "dl":
+                step["pushes"].append(x)
+            elif t in ("consent", "hit", "page"):
+                step[{"consent": "consent", "hit": "hits", "page": "pages"}[t]].append(x)
+            elif t == "err":
+                self.ta_note = self.ta_note or "The debug stream hit an error: " + str(x.get("m"))[:120]
+        for c, v in (d.get("vars") or {}).items():
+            g = self.gtm.setdefault(c, {"tags": [], "triggers": []})
+            g.setdefault("variables", {}).update({n: {"type": (v.get("types") or {}).get(n, ""), "reads": i} for n, i in (v.get("ids") or {}).items()})
+        step["variables"] = {c: v.get("vals") or {} for c, v in (d.get("vars") or {}).items()}
+        if step["events"] or self.stream:
+            self.stream = True
+            rec["gtm"] = step
+            rec["tags"] = stream_tags(step["events"])
+        return self.stream
 
     def route_loader(self, route, request):
         q = dict(parse_qsl(urlparse(request.url).query, keep_blank_values=True))
@@ -501,8 +706,28 @@ class Journey:
         try:
             p.wait_for_url(lambda u: u != before, timeout=20000)
         except Exception:
-            pass
+            if self.captcha():
+                self.solve_captcha()
+                try:
+                    p.wait_for_url(lambda u: u != before, timeout=20000)
+                except Exception:
+                    pass
+        if p.url == before:
+            raise StepBlocked("Continue as guest didn't leave the page" + (": a CAPTCHA is showing" if self.captcha() else ""))
         return "Continued as guest with " + self.guest_email
+
+    def solve_captcha(self):
+        """A CAPTCHA only a person can answer. With a browser window and a terminal the run waits for
+        the tester to answer it; otherwise the step is reported as blocked."""
+        if not (self.headed and sys.stdin.isatty()):
+            raise StepBlocked("A CAPTCHA stopped this step. Run with --headed to answer it yourself when it shows")
+        try:
+            self.page.bring_to_front()
+        except Exception:
+            pass
+        self.log("    → A CAPTCHA is showing in the browser window. Answer it there, then press Enter here (s and Enter to skip).")
+        if self.wait_for_enter() == "s":
+            raise StepBlocked("CAPTCHA skipped by the tester")
 
     def wait_for_enter(self):
         """Wait for Enter in the terminal while the browser keeps working (the preview routing and
@@ -553,12 +778,20 @@ class Journey:
             rec["url"] = self.page.url.split("?")[0]
             rec["capture_gaps"] = ["all vendors (the capture script couldn't run on this page)"]
             rec["notes"] = "Capture failed: " + str(e).splitlines()[0][:200]
-        if self.ta and not self.ta_note:
-            try:
+        if self.ta and not self.read_stream(rec) and not self.ta_note:
+            try:   # no debug stream: read Tag Assistant's own screens, as before
                 rec["tags"] = self.ta.read()
             except Exception as e:
                 rec["tags"] = []
                 self.ta_note = "Tag Assistant stopped answering at " + name + ": " + str(e).splitlines()[0][:120]
+        errs = {}
+        for e in self.errs.get(name) or []:
+            k = (e["kind"], e["text"], e["src"])
+            errs.setdefault(k, dict(e, count=0))["count"] += 1
+        rec["js_errors"] = list(errs.values())[:60]
+        if status == "ok" and self.captcha():
+            rec["status"], rec["error"] = "partial", "A CAPTCHA is showing on this page, so the step may not have finished"
+            status, error = rec["status"], rec["error"]
         try:
             dl = self.page.evaluate(DL_VALUES_JS) or {}
             rec["variables"], rec["variable_sources"] = dl.get("values", {}), dl.get("sources", {})
@@ -642,6 +875,10 @@ class Journey:
                 steps.append(rec)
                 if name == "Product" and not self.product_url:
                     self.product_url = self.page.url.split("?")[0]
+            except StepBlocked as e:
+                self.settle()
+                steps.append(self.save(name, via or "direct", actions, "partial", str(e), out_dir, n))
+                break
             except Exception as e:
                 err = type(e).__name__ + ": " + str(e).splitlines()[0][:200]
                 steps.append(self.save(name, via or "direct", actions, "failed", err, out_dir, n))
@@ -651,14 +888,26 @@ class Journey:
             steps.append(self.manual_purchase(out_dir, n))
         return steps
 
-    def close(self):
+    def close(self, trace_path=None, keep=False):
+        """keep: save the trace (a step didn't finish, or --trace). Returns the path when it was saved."""
+        saved = None
+        if self.tracing:
+            try:
+                if trace_path and (keep or self.trace):
+                    self.ctx.tracing.stop(path=str(trace_path))
+                    saved = trace_path
+                else:
+                    self.ctx.tracing.stop()
+            except Exception:
+                pass
         try:
             self.ctx.close()
         except Exception:
             pass
+        return saved
 
 
-def run_check(name, check, headed=False, only=None, log=print, no_preview=False, no_ta=False):
+def run_check(name, check, headed=False, only=None, log=print, no_preview=False, no_ta=False, trace=False):
     """Run one check for every brand of the release (or just `only`). Returns {site: summary}."""
     from playwright.sync_api import sync_playwright
     rel = release.load(name)
@@ -687,6 +936,7 @@ def run_check(name, check, headed=False, only=None, log=print, no_preview=False,
             log(f"\n{b['site']} · {check}" + (f" · product {urlparse(product).path}" if product else ""))
             started = datetime.now().isoformat(timespec="seconds")
             results = {"meta": {}, "steps": [], "optout": {"steps": []}}
+            requests, gtm, stream = {}, {}, False
             applied, loaded, ta_used, ta_notes = set(), set(), False, []
             ta_prev, ta_live = b.get("ta_links") or ("", "")
             if not no_ta and b["preview_links"] and not ta_live:
@@ -699,11 +949,20 @@ def run_check(name, check, headed=False, only=None, log=print, no_preview=False,
                 # with both links Tag Assistant runs in both checks; with only a live link, in the live check (live only)
                 ta_link = "" if no_ta or not ta_live or (check == "preview" and not ta_prev) else \
                     with_site_url(ta_prev if check == "preview" else ta_live, b["url"])
-                jr = Journey(browser, b, recipe, check, j, product, log, ta_link)
+                jr = Journey(browser, b, recipe, check, j, product, log, ta_link, trace=trace, headed=headed)
+                steps, tfile = None, out_dir / f"trace-{j}.zip"
+                tfile.unlink(missing_ok=True)
                 try:
                     steps = jr.run(out_dir)
                 finally:
-                    jr.close()
+                    kept = jr.close(tfile, keep=steps is None or any(s.get("status") != "ok" for s in steps))
+                if kept:
+                    log(f"    trace saved: uv run playwright show-trace {kept.relative_to(release.ROOT)}")
+                requests[j] = jr.reqs
+                stream = stream or jr.stream
+                for c, g in jr.gtm.items():
+                    if g.get("tags") or c not in gtm:
+                        gtm[c] = g
                 product = product or jr.product_url
                 ta_used = ta_used or bool(jr.ta)
                 if jr.ta_note:
@@ -727,8 +986,12 @@ def run_check(name, check, headed=False, only=None, log=print, no_preview=False,
                                "tag_assistant": ("connected through the " + ("workspace" if check == "preview" else "live version") + " Share link"
                                                  + ("; " + "; ".join(ta_notes) if ta_notes else "")) if ta_used else
                                                 ("; ".join(ta_notes) or "not used: findings come from the calls that reached each vendor"),
-                               "gtm_containers_loaded": sorted(loaded), "preview_applied_to": sorted(applied)}
+                               "gtm_containers_loaded": sorted(loaded), "preview_applied_to": sorted(applied),
+                               "debug_stream": stream}
+            if gtm:
+                results["gtm"] = gtm   # each container's tags, triggers and variables, as it reported them
             (out_dir / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+            (out_dir / "requests.json").write_text(json.dumps(requests), encoding="utf-8")
             if product and not st.get("product_url"):
                 release.save_state(name, **{b["site"]: dict(st, product_url=product)})
             bad = [s["name"] for s in results["steps"] + results["optout"]["steps"] if s["status"] != "ok"]

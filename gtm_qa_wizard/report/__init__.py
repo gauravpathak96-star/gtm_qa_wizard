@@ -1,8 +1,9 @@
 """Builds runs/<release>/report.html from the live and preview results of every brand.
 
-The comparison itself runs inside the report page (engine.js, the rules proven on the old
-tester page), so the HTML file is complete on its own and needs no internet connection.
-`gtm-qa report` opens it in a headless browser once to print the summary in the terminal."""
+The Live vs Preview report is compared in Python (compare.py) and drawn by compare.js. The classic
+report (live-only, or --classic) still compares inside the page with engine.js; `gtm-qa report` opens
+that one in a headless browser once to print its summary. Both are single files that need no internet
+connection; screenshots are linked from the run folder next to them."""
 import html
 import json
 from datetime import datetime
@@ -43,9 +44,41 @@ def gather(name):
     return rel, brands
 
 
-def build(name, data_override=None, live_only=False):
-    """Write the report; data_override replaces the gathered brands (used by the tests). A brand with
-    only a live check, or every brand with live_only, gets a live-only section (no comparison)."""
+def build_compare(name):
+    """Write the Live vs Preview report (compare.py does the comparing, compare.js draws it). Returns
+    (path, brands), or None when no brand has both checks yet."""
+    from .. import compare
+    rel = release.load(name)
+    brands = []
+    for b in rel["brands"]:
+        d = release.RUNS / name / b["site"]
+        noise = _noise(b["site"])
+        live, preview = compare.read_check(d / "live", noise), compare.read_check(d / "preview", noise)
+        if live and preview:
+            brands.append(compare.compare(live, preview, b["site"], noise, b.get("pairs")))
+        else:
+            missing = " and ".join(c for c, x in (("live", live), ("preview", preview)) if not x)
+            brands.append({"site": b["site"], "skipped": f"Not compared yet: the {missing} check hasn't been run for this brand."})
+    if all(b.get("skipped") for b in brands):
+        return None
+    data = {"release": {"name": rel.get("name", name), "tester": rel.get("tester", ""), "note": rel.get("note", "")}, "brands": brands}
+    title = "GTM regression · " + data["release"]["name"]
+    meta = " · ".join(x for x in [data["release"]["note"], data["release"]["tester"] and "Tester: " + data["release"]["tester"],
+                                  "Generated " + datetime.now().strftime("%d %b %Y %H:%M")] if x)
+    page = (HERE / "compare.html").read_text(encoding="utf-8")
+    page = (page.replace("__TITLE__", html.escape(title)).replace("__META__", html.escape(meta))
+            .replace("__PAGE__", (HERE / "compare.js").read_text(encoding="utf-8"))
+            .replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/")))
+    out = release.RUNS / name / "report.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    return out, brands
+
+
+def build(name, data_override=None, live_only=False, classic=False):
+    """Write the classic report (the comparison runs in the page, by engine.js): used for a live-only
+    report and with --classic. data_override replaces the gathered brands (used by the tests). A brand
+    with only a live check, or every brand with live_only, gets a live-only section (no comparison)."""
     rel, brands = gather(name) if data_override is None else (data_override["release"], data_override["brands"])
     data = {"release": {"name": rel.get("name", name), "tester": rel.get("tester", ""), "note": rel.get("note", "")}, "brands": brands,
             "live_only": bool(live_only)}
@@ -57,7 +90,7 @@ def build(name, data_override=None, live_only=False):
             .replace("__ENGINE__", (HERE / "engine.js").read_text(encoding="utf-8"))
             .replace("__PAGE__", (HERE / "page.js").read_text(encoding="utf-8"))
             .replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/")))
-    out = release.RUNS / name / "report.html"
+    out = release.RUNS / name / ("report-classic.html" if classic else "report.html")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
     return out

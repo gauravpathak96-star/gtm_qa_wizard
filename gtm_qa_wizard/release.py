@@ -98,8 +98,9 @@ site = "{site}"
 storefront_preview_link = ""
 
 # ======================================================================
-# Storefront container, published live version: GTM › Versions › the live version ›
-# Preview › Share. Optional: with both storefront links, Tag Assistant records which tags fired.
+# Storefront container, published live version: GTM › Admin › Environments › Live ›
+# Share Preview. (Not the Preview button's link: that one serves whichever workspace you
+# previewed last.) With both storefront links the report shows tags, triggers and variables.
 # ======================================================================
 storefront_live_link = ""
 
@@ -179,6 +180,22 @@ def create(name, sites):
         raise ValueError(f"{p.relative_to(ROOT)} already exists.")
     RELEASES.mkdir(exist_ok=True)
     p.write_text(HEAD.format(name=name) + "".join(BRAND.format(site=s) for s in sites), encoding="utf-8")
+    return p
+
+
+def fill(name, top, brands):
+    """Write answers into a release file create() just made: top is {key: value} for the head,
+    brands is one {field: value} per brand, in the file's order. Only empty fields are filled."""
+    p = path_of(name)
+    head, *blocks = p.read_text(encoding="utf-8").split("\n[[brands]]")
+    def put(text, key, val):
+        return re.sub(rf'(?m)^{re.escape(key)} = ""$', lambda m: f"{key} = {json.dumps(str(val), ensure_ascii=False)}", text, count=1) if val else text
+    for k, v in top.items():
+        head = put(head, k, v)
+    for i, b in enumerate(brands[:len(blocks)]):
+        for k, v in b.items():
+            blocks[i] = put(blocks[i], k, v)
+    p.write_text("\n[[brands]]".join([head] + blocks), encoding="utf-8")
     return p
 
 

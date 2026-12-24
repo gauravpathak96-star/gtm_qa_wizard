@@ -2,6 +2,28 @@
 
 Every change adds an entry here, newest first.
 
+## 2026-12-24 · JavaScript errors, traces on failure
+
+- **JavaScript errors per step:** uncaught exceptions and `console.error` on the site's pages are recorded (`js_errors` in results.json; failed requests are left to requests.json). The report lists them under each step, and one that no step of Live's journey shows is a "New JavaScript error in Preview" finding, to review.
+- **A trace is kept when a step doesn't finish:** every journey records a light Playwright trace (actions, screenshot strip, network, console) and saves it as `trace-<journey>.zip` only if a step failed or stopped; the run prints the command to open it. `--trace` keeps every journey's, with page snapshots.
+- **An on-screen tag that never fires in Preview is a Fail:** tags on Element Visibility, Scroll Depth, Timer and click triggers still aren't counted step by step, but one that fired at two or more steps on Live and whose counterpart fires nowhere in Preview is reported as lost, with the trigger setting that changed. Its missing call isn't reported a second time. On the test release this found a GA4 event tag whose Element Visibility selector had changed: Live fired it at 6 steps, Preview at none.
+- `gtm-qa start --headed` shows the browser window; `start` says what an unlisted brand needs (a site recipe).
+- README: "What Playwright does for the run" lists each Playwright feature the tool uses and what for.
+- Tested: `tests/test_compare.py` (14 rules). A fifth full run (one brand, live + preview) on the final runner code completed every step. A trace is written when asked to keep and discarded otherwise (checked on a local page, not on a real failed step). One full run recorded the errors on every step (the same ones on Live and Preview) and the report raised no false "new error". No step failed in that run, so the saved-trace path hasn't been seen on a real failure.
+
+## 2026-12-22 · New Live vs Preview report, triggers and variables from GTM's debug data
+
+- **New report** (`gtm-qa report`): counts to fix, to review and fixed; one line per difference grouped across steps; a step-by-step view per journey and vendor where every tag opens to its trigger (each condition with the value it saw), blocking triggers, consent state, variables read and resolved settings, Live next to Preview; filters by journey, vendor and text; copy findings as text. The comparison moved to Python (`compare.py`), the page only draws it (`report/compare.js`). The previous report is `--classic` and still does the live-only report.
+- **Tags are paired before they're judged:** by name, then GTM tag ID, then vendor, type, settings and where they fire. On a clean-up release where every tag had been renamed or re-created (no tag ID in common), the old report showed 21 failures, most of them the same tag counted as "stopped firing" under its old name and "fires where it shouldn't" under its new one. The new report shows 3 to fix on the same data. `pairs = { "Old" = "New" }` under a brand overrides a pair.
+- **Why a tag didn't fire:** the report names the blocking trigger that passed, or the condition that wasn't met and the value it saw.
+- **Capture reads GTM's debug stream** (`capture/debug-stream.js`): the messages the container sends Tag Assistant, with every tag, trigger and variable, the triggers that passed on each event, the tags that started and their resolved settings. It replaces clicking through Tag Assistant's screen (kept as a fallback). A tag is tied to its event by event ID and name together, and a tag that starts after its step ended is recorded at the step it started in.
+- **Every request is saved** per step in `requests.json`, with status, emails and hashed IDs redacted. Vendors are classified from it (`vendors.py`), including script requests the old capture dropped (Criteo, Awin, Contentsquare).
+- **Fewer false alarms:** `ep.value` → `epn.value` is no longer a lost value; GA4 user properties are compared per step; a tag or call that only moved to the next step, promotion events and session values aren't counted.
+- **A step that ends on a CAPTCHA is marked incomplete** and isn't compared (Mankind's guest checkout was recorded as done with a reCAPTCHA showing). `--headed` waits for you to solve it.
+- **`gtm-qa start`:** a guided run. It asks for the brand, your name and the Share links, refuses a Live link with the same preview as the workspace link, writes the release file, then runs live, preview and the report. The release file's comment for the Live link now says Admin › Environments › Live › Share Preview. Tested up to the run with made-up links.
+- `gtm-qa run … --trace` saves a Playwright trace per journey.
+- Tested: `tests/test_compare.py` (9 rules, made-up data). Four full runs on one brand (live + preview, both journeys, every step completed, about 3 minutes per check); the same 3 findings to fix came up in each. One run also showed a GA4 `view_cart` missing after Reject all that the others didn't: a single run is one sample. Not tested on the other five sites yet, nor on a release with a separate checkout container.
+
 ## 2026-11-16 · The event each tag fired on, Listrak pop-up
 
 - **Tag fired columns show the event:** after reading a step's tags, the run selects each new event in Tag Assistant's message list (cheq_response, Window Loaded, OneTrustGroupsUpdated, ...) and records which tags fired on it. The report shows it under the tag, e.g. "TikTok - Cheq ✓ on cheq_response". Saved per tag as `events`; runs from before this show the tag alone.
