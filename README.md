@@ -12,9 +12,12 @@ The quickest way is the guided run. It asks for the brand, your name and the two
 uv run gtm-qa start
 ```
 
+A brand that isn't in the list yet needs a site recipe. Type its name at the brand question and `start` says so and creates the recipe with you first (see [Site recipes](#site-recipes)); `gtm-qa add-site <brand>` does the same on its own.
+
 The same steps one at a time, for several brands, re-runs or scripts:
 
 ```
+gtm-qa add-site <brand>            create the site recipe for a new brand (asks for its URL, then looks at the site)
 gtm-qa new <release> --sites a,b   create releases/<release>.toml (one block per brand) and fill it in
 gtm-qa run <release> live          every brand on its Live container, before your change
 gtm-qa run <release> preview       every brand with your workspace loaded through its Share preview link
@@ -138,7 +141,32 @@ Release files and results stay on your computer. They're git-ignored because pre
 - optionally, `price_selector`, the CSS selector of the price inside a product tile, if the cheapest pick can't find prices;
 - `noise_events`: events a noise test showed differ between identical runs (see above).
 
-When a site changes and a step fails, the screenshots show where it stopped. Fix the recipe, then run both checks again with the fixed recipe. `sites/_template.json` shows every field.
+### A new brand: `gtm-qa add-site`
+
+When a brand has no recipe, `start`, `new`, `check` and `run` say so. In a terminal, `start` and `new` offer to create it on the spot; `add-site` creates it at any time:
+
+```
+uv run gtm-qa add-site espa            # add --headed to watch the browser
+```
+
+It asks three things: the brand's name for the report, the homepage URL, and the URL of a category page (Enter to have one looked for in the site's menu). It then visits the site once as a fresh visitor, about half a minute, and works out the rest:
+
+| Step | What it looks for |
+|---|---|
+| Homepage | the GTM containers on the site, and whether `gtm.js` comes from the site's own domain (then that address is added to `gtm_loader_patterns`) |
+| Cookie banner | OneTrust, Cookiebot, Didomi, Usercentrics, TrustArc, Osano, CookieYes, Complianz, Shopify's, or any banner with plainly worded Accept and Reject buttons |
+| Category | the links that are products: a link counts when the nearest block around it that holds a price holds only that product |
+| Product | the Add to basket / bag / cart button, on the cheapest product that has it enabled; it is clicked |
+| Basket | the basket page, from the site's own basket link or the usual addresses |
+| Checkout | the Checkout button; it is clicked once, to see where it leads, whether checkout loads a different GTM container, and whether there's a guest checkout form |
+
+What it can't find, it asks for: it tells you which button, you paste its CSS selector, and it tries it on the page that's open. If you skip a question, the recipe is saved with a `_todo` list and no release runs on it until those are filled in. Nothing is typed into a form, no order is placed, and a CAPTCHA is never solved (`--headed` waits for you to solve it). The cookie banner is closed with Reject where there is one.
+
+Checked against two existing recipes (it arrived at the same selectors and URLs) and by running a full live check on a recipe it wrote. It has not been tried on a site outside the THG platform; the made-up shop in `tests/test_sitewizard.py` is the only cover for unbranded banners and unknown layouts.
+
+### Fixing a recipe
+
+When a site changes and a step fails, the screenshots show where it stopped, and the saved trace shows the click that didn't land. Fix the recipe, then run both checks again with the fixed recipe. `sites/_template.json` shows every field.
 
 Recipes so far: myprotein, lookfantastic, christophe-robin, myvitamins, cult-beauty, mankind.
 
@@ -223,8 +251,11 @@ Kept fixed on purpose: the steps come from the recipe, not from an AI deciding w
 
 ```
 uv run python tests/test_compare.py
+uv run python tests/test_sitewizard.py
 uv run python tests/test_report.py
 ```
+
+`test_sitewizard.py` runs `add-site` in a real browser against a made-up shop served from memory (no network): an unbranded cookie banner, a category found from the menu, product links told apart from menu links, an out-of-stock cheapest product skipped, the basket and Checkout found, a different GTM container on checkout pointed out, an unrecognised button asked for, and a skipped question saved as `_todo`.
 
 `test_compare.py` checks the Live vs Preview rules on a small made-up journey: renamed tags are paired, a lost tag fails and names its blocking trigger, `ep.value` → `epn.value` isn't a failure, a lost variable fails, a tag after Reject all fails, a call that only moved a step isn't reported, an on-screen tag that never fires in Preview fails and names the changed setting, and a JavaScript error new in Preview is flagged.
 

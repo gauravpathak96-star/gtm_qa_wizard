@@ -1,6 +1,7 @@
 """The gtm-qa command.
 
   gtm-qa start                                           guided: answer a few questions, it runs live, preview and the report
+  gtm-qa add-site <brand>                                guided: create the site recipe for a new brand
   gtm-qa new <release> --sites myprotein,lookfantastic   create a release file to fill in
   gtm-qa list                                            releases and how far each has got
   gtm-qa check <release>                                 check the release file before running
@@ -18,13 +19,48 @@ from datetime import datetime
 from . import __version__, release
 
 
+def ask(q, default="", check=None):
+    """One question on the terminal; asked again until check(answer) returns no error."""
+    while True:
+        v = input(f"{q}{f' [{default}]' if default else ''}: ").strip() or default
+        err = check(v) if check else ""
+        if not err:
+            return v
+        print(f"  ✗ {err}")
+
+
+def no_recipe(site, headed=False):
+    """Say the brand has no site recipe and create it with the tester. True when it's ready to run."""
+    from . import sitewizard
+    print(f"\n✗ No site recipe for \"{site}\" yet (recipes so far: {', '.join(release.site_names()) or 'none'}).")
+    print("  A recipe tells the tool how to click through the site: its homepage, cookie banner, a category page, and the Add to basket and Checkout buttons.")
+    if not ask("  Create it now? (Y/n)", "y").lower().startswith("y"):
+        print(f"  Later: uv run gtm-qa add-site {site}")
+        return False
+    return bool(sitewizard.wizard(site, headed=headed, ask=ask))
+
+
+def cmd_add_site(a):
+    from . import sitewizard
+    if not sys.stdin.isatty() and not a.script:
+        print("  ✗ gtm-qa add-site asks questions, so it needs a terminal.")
+        return 1
+    site = sitewizard.wizard(a.site or "", headed=a.headed, ask=ask)
+    if not site:
+        return 1
+    print("Next: uv run gtm-qa start   (it now lists this brand)")
+    return 0
+
+
 def cmd_new(a):
     sites = [x.strip() for x in a.sites.split(",") if x.strip()]
     missing = [x for x in sites if x not in release.site_names()]
+    if missing and sys.stdin.isatty():
+        missing = [x for x in missing if not no_recipe(x)]
     p = release.create(a.release, sites)
     print(f"Created {p.relative_to(release.ROOT)} with {len(sites)} brand(s): {', '.join(sites)}")
     if missing:
-        print(f"! No site recipe yet for: {', '.join(missing)} (recipes so far: {', '.join(release.site_names())})")
+        print(f"! Still no site recipe for: {', '.join(missing)}. Create one with: uv run gtm-qa add-site <brand>")
     print("Open it, paste each brand's GTM Share links (storefront, and checkout if it's a separate container) and your name, then run:")
     print(f"  uv run gtm-qa check {a.release}")
 
@@ -36,14 +72,6 @@ def cmd_start(a):
     if not sys.stdin.isatty() and not a.script:
         print("  ✗ gtm-qa start asks questions, so it needs a terminal. Use gtm-qa new / run / report in scripts.")
         return 1
-
-    def ask(q, default="", check=None):
-        while True:
-            v = input(f"{q}{f' [{default}]' if default else ''}: ").strip() or default
-            err = check(v) if check else ""
-            if not err:
-                return v
-            print(f"  ✗ {err}")
 
     def link(must):
         def check(v):
@@ -59,11 +87,16 @@ def cmd_start(a):
     sites = release.site_names()
     print("GTM regression test: Live against your workspace.\n")
     print("Brands: " + "  ".join(f"{i + 1}) {x}" for i, x in enumerate(sites)))
-    print("(A brand that isn't listed needs a site recipe first: copy sites/_template.json to sites/<brand>.json. See \"Site recipes\" in the README.)")
+    print("For a brand that isn't listed, type its name (lower-case, e.g. espa): its site recipe is created with you first.")
     def pick(v):
-        bad = [x for x in re.split(r"[,\s]+", v) if x and not (x in sites or (x.isdigit() and 0 < int(x) <= len(sites)))]
-        return f"Not a brand: {', '.join(bad)}" if bad or not v else ""
+        from .sitewizard import SITE_RE
+        bad = [x for x in re.split(r"[,\s]+", v) if x and not (x in sites or (x.isdigit() and 0 < int(x) <= len(sites)) or (not x.isdigit() and SITE_RE.match(x)))]
+        return f"Not a brand: {', '.join(bad)}. Use a number from the list, or a lower-case name (letters, numbers, -)." if bad or not v else ""
     chosen = [sites[int(x) - 1] if x.isdigit() else x for x in re.split(r"[,\s]+", ask("Which brand(s)? Numbers or names, comma-separated", check=pick)) if x]
+    for site in chosen:
+        if site not in sites and not no_recipe(site, a.headed):
+            print("  ✗ Stopped: the test can't run without that recipe.")
+            return 1
     name = ask("Name for this test (lower-case, e.g. mankind-cleanup)", f"{chosen[0]}-{datetime.now():%Y%m%d}",
                lambda v: "" if release.NAME_RE.match(v) and not release.path_of(v).exists() else
                ("That name is taken: pick another." if release.path_of(v).exists() else "Use lower-case letters, numbers, - and _."))
@@ -244,6 +277,11 @@ def main(argv=None):
     p.add_argument("release", help="short name, e.g. thg-consent-fix")
     p.add_argument("--sites", required=True, help="site recipes from sites/, comma-separated, e.g. myprotein,lookfantastic")
     p.set_defaults(fn=cmd_new)
+    p = sub.add_parser("add-site", help="guided: create the site recipe for a new brand (asks for its URL, then looks at the site)")
+    p.add_argument("site", nargs="?", help="short lower-case name for the brand, e.g. espa")
+    p.add_argument("--headed", action="store_true", help="show the browser window while the site is looked at")
+    p.add_argument("--script", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_add_site)
     p = sub.add_parser("start", help="guided: answer a few questions, then it runs live, preview and the report")
     p.add_argument("--script", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--headed", action="store_true", help="show the browser window while it runs")

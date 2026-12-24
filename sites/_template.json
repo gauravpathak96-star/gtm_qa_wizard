@@ -1,5 +1,5 @@
 {
-  "_help": "Copy to sites/<site>.json. Keys starting with _ are notes. Every check follows the journey exactly, so keep it to the standard steps.",
+  "_help": "Easiest: uv run gtm-qa add-site <site> writes this file for you. By hand: copy to sites/<site>.json. Keys starting with _ are notes. Every check follows the journey exactly, so keep it to the standard steps.",
   "site_name": "Brand name",
   "url": "https://www.example-brand.com",
   "_banner_help": "Before consent and Home are added by the runner. Accept/Reject: CSS selectors of the cookie banner buttons. OneTrust's are tried anyway, and Cookie settings › Reject All when there's no Reject button.",

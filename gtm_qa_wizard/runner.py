@@ -42,6 +42,7 @@ CAPTCHA = ("iframe[src*='recaptcha'][src*='bframe']", "iframe[src*='hcaptcha.com
            "iframe[src*='challenges.cloudflare.com']", "iframe[src*='geo.captcha-delivery.com']")
 # request types that are never tracking calls
 IGNORED_TYPES = {"document", "stylesheet", "script", "font", "media", "manifest", "texttrack", "eventsource", "websocket", "other"}
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 ONETRUST_ACCEPT = ["#onetrust-accept-btn-handler"]
 ONETRUST_REJECT = ["#onetrust-reject-all-handler"]
 ONETRUST_SETTINGS = ["#onetrust-pc-btn-handler"]
@@ -335,8 +336,7 @@ class Journey:
             for l in brand["preview_links"]:
                 p = parse_preview(l)
                 self.previews[p["container"] or "*"] = p
-        ua = recipe.get("user_agent") or ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                                          "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+        ua = recipe.get("user_agent") or USER_AGENT
         self.ctx = browser.new_context(viewport={"width": 1366, "height": 900}, user_agent=ua, locale="en-GB",
                                        ignore_https_errors=True)
         self.errs = {}        # step -> JavaScript errors the site's pages raised during it

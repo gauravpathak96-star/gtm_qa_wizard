@@ -168,7 +168,8 @@ def site_names():
 def recipe(site):
     p = SITES / f"{site}.json"
     if not p.exists():
-        raise ValueError(f"No site recipe sites/{site}.json. Recipes so far: {', '.join(site_names()) or 'none'}")
+        raise ValueError(f"No site recipe for \"{site}\" yet (recipes so far: {', '.join(site_names()) or 'none'}). "
+                         f"Create it with: uv run gtm-qa add-site {site}")
     return json.loads(p.read_text(encoding="utf-8"))
 
 
@@ -239,7 +240,11 @@ def problems(rel, check=None):
     for b in rel["brands"]:
         s = b.get("site", "?")
         if not (SITES / f"{s}.json").exists():
-            out.append(("error", f"{s}: no site recipe sites/{s}.json yet"))
+            out.append(("error", f"{s}: no site recipe yet. Create it with: uv run gtm-qa add-site {s}"))
+            continue
+        if recipe(s).get("_todo"):
+            out.append(("error", f"{s}: sites/{s}.json isn't finished. Still to fill in: {'; '.join(recipe(s)['_todo'])}. "
+                                 f"Fill those in and delete its \"_todo\" line, or run: uv run gtm-qa add-site {s}"))
             continue
         if not str(b.get("url", "")).startswith("http"):
             out.append(("error", f"{s}: no homepage: add url to the brand or to sites/{s}.json"))

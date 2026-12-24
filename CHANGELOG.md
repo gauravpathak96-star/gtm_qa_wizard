@@ -2,6 +2,14 @@
 
 Every change adds an entry here, newest first.
 
+## 2026-12-24 · `gtm-qa add-site`: a recipe for a new brand, by question and answer
+
+- **A brand with no recipe is now said so, and created on the spot.** `gtm-qa start` accepts a brand name that isn't in its list, says `No site recipe for "<brand>" yet` and asks whether to create it; `gtm-qa new` does the same in a terminal; `check` and `run` name the command. Before, `start` rejected the name and the fix was to copy `sites/_template.json` by hand.
+- **`gtm-qa add-site <brand>`** (`sitewizard.py`) asks for the brand's name, homepage and a category page (or finds one from the menu), then visits the site once and works out the cookie banner buttons, the product link selector, the Add to basket button, the basket page and the Checkout button, clicking through as a run would. It reports the GTM containers it saw, a `gtm.js` served from the site's own domain, a different container on checkout, and a guest checkout form. What it can't find it asks for, and tries the answer on the open page.
+- **An unfinished recipe can't be run:** skipped questions are saved under `_todo`, and `check` / `run` stop on it with the list.
+- No form is filled, no order placed, no CAPTCHA solved; the banner is closed with Reject where there is one.
+- Tested: `tests/test_sitewizard.py` (13 checks, a made-up shop in a real browser). On two existing sites it arrived at the recipes' own selectors and URLs in about 30 seconds each, and a full live check (both journeys, 14 steps) completed on a recipe it wrote. Not tried on a site outside the THG platform.
+
 ## 2026-12-24 · JavaScript errors, traces on failure
 
 - **JavaScript errors per step:** uncaught exceptions and `console.error` on the site's pages are recorded (`js_errors` in results.json; failed requests are left to requests.json). The report lists them under each step, and one that no step of Live's journey shows is a "New JavaScript error in Preview" finding, to review.
